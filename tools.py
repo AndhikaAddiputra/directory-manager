@@ -20,30 +20,13 @@ def set_workspace(path: str | Path) -> Path:
         raise ValueError("Folder root tidak boleh dipilih.")
     WORKSPACE = p
     return WORKSPACE
-CATEGORIES = ("Documents", "Images", "Videos", "Audio", "Code", "Data", "Archives", "Others")
-EXT_MAP = {
-    "Documents": {".txt", ".md", ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".rtf", ".odt"},
-    "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".heic", ".ico"},
-    "Videos": {
-        ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".flv",
-        ".mpeg", ".mpg", ".3gp", ".m2ts", ".vob", ".ogv",
-        ".hevc", ".hvc", ".h265", ".h264",
-    },
-    "Audio": {
-        ".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".oga", ".opus",
-        ".wma", ".aiff", ".aif", ".alac", ".mid", ".midi", ".amr",
-    },
-    "Code": {".py", ".js", ".ts", ".tsx", ".mts", ".cts", ".jsx", ".java", ".c", ".cpp", ".h", ".html", ".css", ".ipynb"},
-    "Data": {".csv", ".tsv", ".xlsx", ".xls", ".json", ".xml"},
-    "Archives": {".zip", ".rar", ".tar", ".gz", ".bz2", ".7z"},
-}
+
+# Peta ekstensi diambil dari satu sumber: categories.py
+from categories import CATEGORIES, EXT_MAP, ext_category  # noqa: E402
 
 
 def _saran_kategori(f: Path) -> str:
-    for cat, exts in EXT_MAP.items():
-        if f.suffix.lower() in exts:
-            return cat
-    return "Others"
+    return ext_category(f)
 
 
 def _aman(path: str) -> Path:

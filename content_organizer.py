@@ -1,6 +1,7 @@
 """content_organizer.py
 Tambahan untuk proyek: klasifikasi + ringkasan file berdasarkan ISI.
-File ini berdiri sendiri (tidak mengubah main.py / agent.py yang lama).
+Sejak integrasi, fungsi di sini dipakai sebagai TOOL oleh agen (integrated.py) dan
+executor-nya (execute_plan, safe_move, undo_moves) dipakai main.py maupun dashboard.py.
 
 Install tambahan:  pip install pypdf python-docx
 Jalankan:  python content_organizer.py [path-folder]
@@ -17,30 +18,17 @@ from pydantic import BaseModel, Field
 from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
 
+from categories import EXT_MAP, REVIEW_FOLDER, ext_category as _ext_category
+
 # ---------------- Konfigurasi ----------------
 WORKSPACE = Path("./test_workspace").resolve()
 MODEL = "qwen3.5:9b"          # ganti ke "qwen3.5:9b" untuk perbandingan
 SNIPPET_CHARS = 800           # cuplikan isi yang dikirim ke LLM (hemat token)
 MIN_CONFIDENCE = 0.6          # di bawah ini -> masuk folder "Perlu Ditinjau"
-REVIEW_FOLDER = "Perlu Ditinjau"
 
-# File non-teks diputuskan lewat aturan ekstensi (tanpa LLM = cepat & hemat)
-EXT_RULES = {
-    "Documents": {".txt", ".md", ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".rtf", ".odt"},
-    "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".heic", ".ico"},
-    "Videos": {
-        ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".flv",
-        ".mpeg", ".mpg", ".3gp", ".m2ts", ".vob", ".ogv",
-        ".hevc", ".hvc", ".h265", ".h264",
-    },
-    "Audio": {
-        ".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".oga", ".opus",
-        ".wma", ".aiff", ".aif", ".alac", ".mid", ".midi", ".amr",
-    },
-    "Code": {".py", ".js", ".ts", ".tsx", ".mts", ".cts", ".jsx", ".java", ".c", ".cpp", ".h", ".html", ".css"},
-    "Data": {".csv", ".tsv", ".xlsx", ".xls", ".json", ".xml"},
-    "Archives": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2"},
-}
+# File non-teks diputuskan lewat aturan ekstensi (tanpa LLM = cepat & hemat).
+# Peta ekstensi diambil dari satu sumber: categories.py
+EXT_RULES = EXT_MAP
 
 def set_workspace(path: str | Path) -> Path:
     """Ganti folder yang dirapikan. Pemindahan tetap hanya di dalam folder ini."""
@@ -191,11 +179,14 @@ def ask_categories(files: List[Path]) -> List[str]:
 def _clean_folder(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", name).strip() or REVIEW_FOLDER
 
-def safe_move(src: Path, category: str) -> Path:
+def safe_move(src: Path, category: str, workspace: Path | None = None) -> Path:
+    ws = (workspace or WORKSPACE).resolve()
     src = src.resolve()
-    if WORKSPACE not in src.parents:
+    if ws not in src.parents:
         raise ValueError("File di luar folder yang dipilih")
-    dest_dir = WORKSPACE / _clean_folder(category)
+    dest_dir = (ws / _clean_folder(category)).resolve()
+    if dest_dir.parent != ws:  # cegah kategori seperti ".." atau "." keluar/menimpa akar
+        dest_dir = ws / REVIEW_FOLDER
     dest_dir.mkdir(exist_ok=True)
     dest = dest_dir / src.name
     n = 1
@@ -288,11 +279,42 @@ def undo_moves(workspace: Path | None = None) -> int:
 
 
 def ext_category(path: Path) -> str:
-    ext = path.suffix.lower()
-    for folder, exts in EXT_RULES.items():
-        if ext in exts:
-            return folder
-    return "Others"
+    return _ext_category(path)
+
+
+def execute_plan(moves, workspace: Path | None = None) -> tuple[list, list, list]:
+    """Executor Jalur B: jalankan rencana yang sudah dikonfirmasi pengguna.
+
+    moves: daftar (nama_file, kategori) untuk file yang langsung ada di folder kerja.
+    Menulis .move_log.json (untuk undo) bila ada file yang dipindah.
+    Mengembalikan (log, errors, folder_baru).
+    """
+    ws = (workspace or WORKSPACE).resolve()
+    moves = [(str(n), str(c)) for n, c in moves]
+    planned_new, seen = [], set()
+    for _, cat in moves:
+        folder = _clean_folder(cat)
+        if folder not in seen:
+            seen.add(folder)
+            if not (ws / folder).exists():
+                planned_new.append(folder)
+    log, errors = [], []
+    for name, cat in moves:
+        if Path(name).name != name or name in ("", ".", ".."):
+            errors.append(f"{name}: nama file tidak valid (harus file langsung di folder kerja)")
+            continue
+        src = ws / name
+        try:
+            if not src.is_file():
+                raise FileNotFoundError("file tidak ditemukan")
+            dest = safe_move(src, cat, ws)
+            log.append({"from": str(src), "to": str(dest)})
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    if log:
+        (ws / ".move_log.json").write_text(json.dumps(log, indent=2, ensure_ascii=False), encoding="utf-8")
+    created = [c for c in planned_new if (ws / c).exists()]
+    return log, errors, created
 
 # ---------------- Orkestrasi ----------------
 def main():
@@ -344,12 +366,9 @@ def main():
         return
 
     # 3) Eksekusi + simpan log untuk undo
-    log = []
-    for f, cat, _, _ in plan:
-        original = str(f)
-        dest = safe_move(f, cat)
-        log.append({"from": original, "to": str(dest)})
-    (WORKSPACE / ".move_log.json").write_text(json.dumps(log, indent=2, ensure_ascii=False), encoding="utf-8")
+    log, errors, _ = execute_plan([(f.name, cat) for f, cat, _, _ in plan])
+    for err in errors:
+        print(f"  [Gagal] {err}")
     print(f"\nSelesai. {len(log)} file dipindahkan. Log undo: {WORKSPACE / '.move_log.json'}")
 
 

@@ -1,19 +1,23 @@
-"""dashboard.py - UI Streamlit untuk Content-Based Organizer.
+"""dashboard.py - UI Streamlit untuk sistem terpadu (agen Jalur A + klasifikasi isi Jalur B).
 
-Install:  pip install streamlit
+Alur: pilih folder -> tentukan kategori (ketik / usulan AI) -> agen menyusun rencana
+(dry-run, dengan jejak tool call per file) -> pengguna memeriksa & mengonfirmasi ->
+executor Jalur B memindahkan file dan menulis .move_log.json -> laporan & undo.
+
+Install:  pip install -r requirements.txt
 Jalankan (dari folder proyek):
     streamlit run dashboard.py
 """
-import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 import content_organizer as co
+import integrated as ig
+from categories import CONTENT_EXTS
 
 st.set_page_config(page_title="Organizer", layout="wide", initial_sidebar_state="collapsed")
 
@@ -24,6 +28,7 @@ ss = st.session_state
 ss.setdefault("cats_raw", "")
 ss.setdefault("plan", None)
 ss.setdefault("stats", None)
+ss.setdefault("traces", {})
 ss.setdefault("history", [])
 ss.setdefault("folder_path", "")
 
@@ -103,8 +108,7 @@ def pick_folder() -> str | None:
 
 
 def apply_model(name: str):
-    co.MODEL = name
-    co.llm = co._make_llm()  # analyze_content membaca variabel global llm saat dipanggil
+    ig.set_model(name)  # agen dan klasifikasi isi memakai model yang sama
 
 
 def parse_cats(raw: str) -> list:
@@ -116,11 +120,11 @@ def reset_current_folder():
         st.error("Pilih folder atau masukan path folder yang ingin dirapihkan")
         return
     try:
-        target = co.set_workspace(ss.folder_path)
+        target = ig.set_workspace(ss.folder_path)
     except ValueError as e:
         st.error(str(e))
         return
-    ss.plan, ss.stats = None, None
+    ss.plan, ss.stats, ss.traces = None, None, {}
     ss.move_report, ss.move_summary, ss.move_errors = "", "", []
     if target == DEMO_WORKSPACE:
         res = subprocess.run(
@@ -272,7 +276,7 @@ active = None
 entered_path = (ss.get("folder_path") or "").strip()
 if entered_path:
     try:
-        active = co.set_workspace(entered_path)
+        active = ig.set_workspace(entered_path)
     except ValueError as e:
         folder_error = str(e)
 
@@ -368,7 +372,7 @@ with st.container(key="shell"):
         )
 
         models = installed_models()
-        default_idx = models.index(co.MODEL) if co.MODEL in models else 0
+        default_idx = models.index(ig.DEFAULT_MODEL) if ig.DEFAULT_MODEL in models else 0
         set_model, set_conf, set_snip = st.columns(3)
         with set_model:
             model = st.selectbox("Model Ollama", models, index=default_idx)
@@ -395,8 +399,8 @@ with st.container(key="shell"):
                 "File": [f.name for f in files],
                 "Tipe": [f.suffix.lower() or "-" for f in files],
                 "Ukuran (KB)": [round(f.stat().st_size / 1024, 1) for f in files],
-                "Jalur": ["LLM (isi file)" if f.suffix.lower() in (".txt", ".md", ".pdf", ".docx")
-                          else "Aturan ekstensi" for f in files],
+                "Jalur": ["Agen + analisis isi (LLM)" if f.suffix.lower() in CONTENT_EXTS
+                          else "Agen + aturan ekstensi" for f in files],
             })
             st.dataframe(scan_df, hide_index=True)
 
@@ -423,56 +427,44 @@ with st.container(key="shell"):
 
         # ---------------- 3. Analisis ----------------
         st.markdown('<div id="analisis"></div>', unsafe_allow_html=True)
-        st.subheader("Analisis isi file")
+        st.subheader("Analisis oleh agen")
+        st.caption("Agen memutuskan per file: dokumen dianalisis isinya lewat tool analyze_file_content, "
+                   "file lain memakai aturan ekstensi. Agen hanya MENGUSULKAN (propose_move); "
+                   "belum ada file yang dipindah sampai Anda mengonfirmasi.")
         if st.button("Mulai analisis", type="primary", disabled=not (files and categories)):
             apply_model(model)
-            co.MIN_CONFIDENCE = min_conf
-            plan, bar = [], st.progress(0.0, text="Memulai...")
-            total_start = time.perf_counter()
-            for i, f in enumerate(files):
-                t0 = time.perf_counter()
-                snippet = co.extract_text(f, snippet_chars)
-                if snippet:
-                    a = co.analyze_content(f.name, snippet, categories)
-                    row = (a.category, a.confidence, "LLM", a.summary)
-                else:
-                    row = (co.ext_category(f), 1.0, "Ekstensi", "")
-                plan.append({
-                    "Pindah": True, "File": f.name, "Kategori": row[0],
-                    "Confidence": round(row[1], 2), "Metode": row[2],
-                    "Waktu (dtk)": round(time.perf_counter() - t0, 1), "Ringkasan": row[3],
-                })
-                bar.progress((i + 1) / len(files), text=f"{f.name} -> {row[0]}")
-            total = time.perf_counter() - total_start
-            bar.empty()
+            bar = st.progress(0.0, text="Memulai agen...")
 
-            llm_rows = [r for r in plan if r["Metode"] == "LLM"]
-            ss.plan = plan
-            ss.stats = {
-                "Model": model, "Total (dtk)": round(total, 1), "File": len(plan),
-                "File via LLM": len(llm_rows),
-                "Rata-rata per file LLM (dtk)": round(sum(r["Waktu (dtk)"] for r in llm_rows) / len(llm_rows), 1)
-                if llm_rows else 0,
-                "Perlu Ditinjau": sum(1 for r in plan if r["Kategori"] == co.REVIEW_FOLDER),
-            }
-            ss.history.append(ss.stats)
+            def _progress(i, n, row, trace):
+                bar.progress((i + 1) / n, text=f"{row['File']} -> {row['Kategori']} ({row['Metode']})")
+
+            plan, traces, stats = ig.plan_folder(
+                categories, model=model, min_conf=min_conf, snippet_chars=snippet_chars,
+                on_file=_progress,
+            )
+            bar.empty()
+            ss.plan, ss.traces, ss.stats = plan, traces, stats
+            ss.history.append(stats)
 
         # ---------------- 4. Rencana (dry-run) ----------------
         if ss.plan:
             st.subheader("Rencana pemindahan")
             s = ss.stats
-            c1, c2, c3, c4 = st.columns(4)
+            c1, c2, c3, c4, c5 = st.columns(5)
             c1.metric("Total waktu", f"{s['Total (dtk)']} dtk")
-            c2.metric("Rata-rata per file LLM", f"{s['Rata-rata per file LLM (dtk)']} dtk")
-            c3.metric("File via LLM", f"{s['File via LLM']} / {s['File']}")
-            c4.metric("Perlu Ditinjau", s["Perlu Ditinjau"])
+            c2.metric("Rata-rata per file", f"{s['Rata-rata per file (dtk)']} dtk",
+                      help="Target IK-5: ≤ 10 detik per file")
+            c3.metric("File via analisis isi", f"{s['File via LLM']} / {s['File']}")
+            c4.metric("Tool calls agen", s["Tool calls"],
+                      help=f"Fallback verifier: {s['Fallback verifier']}")
+            c5.metric("Perlu Ditinjau", s["Perlu Ditinjau"])
 
             options = sorted(set(categories) | {co.REVIEW_FOLDER, "Others"} | set(co.EXT_RULES.keys())
                              | {r["Kategori"] for r in ss.plan})
             st.caption("Kategori bisa diubah manual lewat dropdown. Hilangkan centang untuk melewati file.")
             edited = st.data_editor(
                 pd.DataFrame(ss.plan), hide_index=True, key="plan_editor",
-                disabled=["File", "Confidence", "Metode", "Waktu (dtk)", "Ringkasan"],
+                disabled=["File", "Confidence", "Metode", "Tool calls", "Waktu (dtk)", "Ringkasan"],
                 column_config={
                     "Pindah": st.column_config.CheckboxColumn("Pindah"),
                     "Kategori": st.column_config.SelectboxColumn("Kategori", options=options, required=True),
@@ -481,28 +473,24 @@ with st.container(key="shell"):
             )
             st.bar_chart(edited[edited["Pindah"]]["Kategori"].value_counts())
 
+            # ---------------- Jejak tool call agen ----------------
+            with st.expander("Jejak tool call agen per file (bukti keputusan agen)"):
+                for fname, trace in (ss.get("traces") or {}).items():
+                    st.markdown(f"**{fname}**")
+                    if trace:
+                        st.dataframe(pd.DataFrame(trace).rename(columns={
+                            "jenis": "Langkah", "tool": "Tool", "isi": "Argumen / hasil"}),
+                            hide_index=True, use_container_width=True)
+                    else:
+                        st.caption("Tidak ada jejak.")
+
             # ---------------- 5. Eksekusi ----------------
             st.subheader("Eksekusi")
             confirm = st.checkbox("Saya sudah memeriksa rencana di atas")
             if st.button("Pindahkan file", disabled=not confirm):
                 rows = edited[edited["Pindah"]]
-                created, seen = [], set()
-                for _, r in rows.iterrows():
-                    folder_name = co._clean_folder(str(r["Kategori"]))
-                    if folder_name in seen:
-                        continue
-                    seen.add(folder_name)
-                    if not (co.WORKSPACE / folder_name).exists():
-                        created.append(folder_name)
-                log, errors = [], []
-                for _, r in rows.iterrows():
-                    src = co.WORKSPACE / r["File"]
-                    try:
-                        dest = co.safe_move(src, r["Kategori"])
-                        log.append({"from": str(src), "to": str(dest)})
-                    except Exception as e:
-                        errors.append(f"{r['File']}: {e}")
-                move_log_path().write_text(json.dumps(log, indent=2, ensure_ascii=False), encoding="utf-8")
+                log, errors, created = co.execute_plan(
+                    [(r["File"], r["Kategori"]) for _, r in rows.iterrows()])
                 ss.plan = None
                 ss.move_errors = errors
                 if log:

@@ -4,31 +4,65 @@ Aplikasi perapi folder yang berjalan sepenuhnya di komputer sendiri. Model bahas
 
 Repositori: https://github.com/AndhikaAddiputra/directory-manager
 
-Ada dua jalur yang berdiri sendiri.
+Sejak branch `integrasi-jalur-a-b`, dua jalur lama (agen CLI dan organizer isi) **dilebur menjadi satu sistem**. Agen LangChain dari Jalur A menjadi pengambil keputusan, klasifikasi isi dari Jalur B menjadi salah satu tool agen, executor dan undo Jalur B dipakai untuk memindahkan file, dan Streamlit menjadi antarmukanya. CLI `main.py` memakai mesin yang sama.
 
-| Jalur | Masuk | Model bawaan | Yang memutuskan kategori |
+| Masuk | Mesin | Model bawaan | Yang memutuskan kategori |
 |---|---|---|---|
-| Agen CLI | `python main.py` | `qwen2.5:7b` | Saran ekstensi dari `tools.py`. File `.txt` dan `.md` dibaca lalu diringkas. |
-| Organizer isi | `streamlit run dashboard.py` atau `python content_organizer.py` | `qwen3.5:9b` | File yang ada teksnya diklasifikasi ke kategori yang diketik pengguna. File lain memakai aturan ekstensi. |
+| `streamlit run dashboard.py` | `integrated.py` | `qwen2.5:7b` | Agen. Dokumen berteks lewat tool `analyze_file_content` (kategori pengguna, confidence rendah ke `Perlu Ditinjau`). File lain lewat aturan ekstensi. |
+| `python main.py` | `integrated.py` | `qwen2.5:7b` | Sama dengan dashboard. |
+| `python content_organizer.py` | `content_organizer.py` | `qwen3.5:9b` | CLI lama Jalur B, tetap ada untuk perbandingan. Tanpa agen. |
 
-`main.py` tidak memanggil `content_organizer.py`. Dashboard tidak memanggil agen di `agent.py`.
+## Sistem terpadu
+
+Alurnya ada di `integrated.py`. Dashboard dan `main.py` hanya memanggil `plan_folder()` lalu `execute()`.
+
+1. **Folder dan kategori.** Pengguna memilih folder. Kategori diketik sendiri atau diusulkan AI dari cuplikan isi file (`propose_categories`), lalu bisa diedit.
+2. **Perencanaan oleh agen (dry-run).** Orchestrator (kode) mendaftar file yang langsung ada di folder. Setiap file mendapat percakapan agen baru yang pendek (konteks terisolasi), berisi path, ekstensi, saran kategori ekstensi, dan tanda `Dokumen: ya/tidak`.
+   - File non-dokumen: agen langsung memanggil `propose_move` dengan saran ekstensi. **1 panggilan LLM.**
+   - Dokumen (`.txt`, `.md`, `.pdf`, `.docx`): agen memanggil `analyze_file_content` (1 panggilan LLM klasifikasi dengan structured output), lalu `propose_move` dengan kategori hasil analisis. **3 panggilan LLM.** Jika dokumen tidak berisi teks yang bisa dibaca, agen memakai saran ekstensi.
+   - `propose_move` memakai `return_direct=True`, jadi putaran agen berhenti setelah usulan dicatat tanpa panggilan LLM tambahan untuk "jawaban akhir".
+   - `propose_move` **tidak memindahkan file**. Ia hanya mencatat usulan.
+3. **Verifier deterministik** (tanpa LLM) memeriksa setiap usulan: harus ada, dokumen berteks harus sudah dianalisis, kategori dokumen harus sama dengan hasil analisis (agen tidak boleh mengabaikan `Perlu Ditinjau`), dan file non-dokumen harus memakai aturan ekstensi. Jika melanggar, agen diberi satu kesempatan ulang. Jika tetap gagal, atau Ollama error, verifier memakai aturan deterministik dan menandai baris itu `Verifier: fallback`. Dokumen yang gagal dianalisis karena error masuk `Perlu Ditinjau`.
+4. **Rencana dan jejak.** Setiap baris rencana berisi file, kategori, confidence, metode (`Agen: isi (LLM)`, `Agen: ekstensi`, atau `Verifier: fallback`), jumlah tool call, waktu, dan ringkasan. Jejak tool call per file (instruksi, tool call beserta argumen, hasil tool, catatan verifier) ditampilkan di dashboard dan dicetak di CLI sebagai bukti keputusan agen.
+5. **Konfirmasi.** Di dashboard, pengguna bisa mengubah kategori, menghilangkan centang, lalu mencentang "Saya sudah memeriksa rencana di atas" dan menekan "Pindahkan file". Di CLI, pengguna menjawab `y`.
+6. **Eksekusi.** `content_organizer.execute_plan` memindahkan file dengan `safe_move` (tidak menimpa, nama bentrok diberi akhiran `_1`), menulis `.move_log.json`, dan menghasilkan laporan pemindahan.
+7. **Undo.** Tombol "Kembalikan pemindahan terakhir" di dashboard atau `python main.py --undo [folder]`.
+
+Agen dan klasifikasi isi memakai **model yang sama** (`integrated.set_model`) supaya Ollama cukup memuat satu model. Model agen: `ChatOllama`, `temperature=0`, `num_ctx=4096`. Untuk model `qwen3*`, mode thinking dimatikan. `recursion_limit` per file adalah 8.
+
+### Tool agen terpadu
+
+| Tool | Fungsi | LLM? |
+|---|---|---|
+| `analyze_file_content(file_path)` | Ekstrak cuplikan isi lalu klasifikasi ke kategori pengguna. Mengembalikan JSON `category`, `confidence`, `summary`. Confidence di bawah ambang menjadi `Perlu Ditinjau`. | Ya (1 panggilan) |
+| `classify_by_extension(file_path)` | Kategori dari `categories.py`. | Tidak |
+| `propose_move(file_path, category, summary)` | Mencatat usulan. Kategori harus salah satu kategori pengguna, kategori ekstensi, atau `Perlu Ditinjau`. | Tidak |
+
+Ketiga tool menolak path di luar folder kerja dan path di subfolder.
+
+### Peta ekstensi tunggal
+
+Peta ekstensi kini hanya ada di `categories.py`. `tools.EXT_MAP` dan `content_organizer.EXT_RULES` menunjuk objek yang sama. Perbedaan lama soal `.ipynb` sudah hilang: `.ipynb` masuk `Code` di semua jalur.
 
 ## Isi proyek
 
 | Berkas | Peran |
 |---|---|
-| `main.py` | Orchestrator CLI. Meminta path, memindai folder, lalu menjalankan agen sekali untuk setiap file. |
-| `agent.py` | Agen LangChain (`create_agent`) dengan tiga tool dan prompt sistem berbahasa Indonesia. |
-| `tools.py` | Tool `scan_directory`, `read_text_file`, dan `move_file`, plus batas folder kerja. |
-| `content_organizer.py` | Ekstraksi teks, klasifikasi isi, usulan kategori, pemindahan aman, dan undo. |
-| `dashboard.py` | Antarmuka Streamlit. Nama tampilan: Organizer. |
+| `categories.py` | Satu-satunya peta ekstensi ke kategori, `REVIEW_FOLDER`, dan daftar ekstensi dokumen. |
+| `integrated.py` | Mesin terpadu: tool agen, orchestrator per file, verifier, `plan_folder()`, `execute()`. |
+| `main.py` | CLI terpadu: rencana (dry-run) dengan jejak tool call, konfirmasi `y/N`, pemindahan, laporan, `--undo`. |
+| `agent.py` | Membangun agen LangChain (`create_agent` + `ChatOllama`) dari `integrated.py`. |
+| `tools.py` | Tool lama Jalur A (`scan_directory`, `read_text_file`, `move_file`) dan batas folder kerja. Agen terpadu tidak memakai `move_file`. |
+| `content_organizer.py` | Ekstraksi teks, klasifikasi isi, usulan kategori, executor `execute_plan`, pemindahan aman, undo, laporan. |
+| `dashboard.py` | Antarmuka Streamlit untuk sistem terpadu. Nama tampilan: Organizer. |
 | `reset_workspace.py` | Menghapus `test_workspace/` lalu menyalin ulang `test_workspace_backup/`. |
 | `test_workspace_backup/` | Kondisi demo yang berantakan. |
 | `.streamlit/config.toml` | Tema terang dashboard. |
-| `requirements.txt` | Dependensi agen. Paket dashboard belum tercantum di sini. |
+| `requirements.txt` | Semua dependensi (agen, dashboard, ekstraksi dokumen, pytest). |
 | `tests/accuracy_scale.py` | Uji kategori dan pemindahan pada 100, 1.000, dan 10.000 file. |
 | `tests/accuracy_recovery.py` | Uji undo, benturan nama, dan batas folder. |
-| `README.md` | Petunjuk singkat versi awal. Daftar kategorinya sudah tertinggal dari kode sekarang. |
+| `tests/test_integrasi.py` | Smoke test sistem terpadu tanpa Ollama (LLM palsu). |
+| `README.md` | Petunjuk singkat sistem terpadu. |
 
 `venv/` tidak ikut ke git.
 
@@ -38,18 +72,19 @@ Python yang dipakai di mesin ini adalah 3.13. README menyebut 3.10 ke atas.
 
 ```bash
 ollama pull qwen2.5:7b
-ollama pull qwen3.5:9b
 
 python3.13 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-pip install streamlit pandas pypdf python-docx
 ```
 
-`qwen2.5:7b` untuk agen CLI. `qwen3.5:9b` untuk dashboard dan `content_organizer.py`. Keduanya harus sudah ada di Ollama sebelum analisis isi dijalankan.
+`qwen2.5:7b` adalah model bawaan sistem terpadu (agen dan klasifikasi isi). Model lain bisa dipilih di dashboard, dengan `--model`, atau variabel lingkungan `DM_MODEL`. `python content_organizer.py` (CLI lama Jalur B) masih memakai `qwen3.5:9b` secara bawaan.
 
 ```bash
 python main.py
+python main.py /path/ke/folder --kategori "Jurnal AI, Ekonomi"
+python main.py --undo
+python -m pytest -q tests
 python content_organizer.py
 python content_organizer.py /path/ke/folder
 streamlit run dashboard.py
@@ -75,7 +110,9 @@ Di `tools.py`, path relatif pada tool dianggap relatif terhadap folder kerja. Ka
 
 File yang namanya diawali titik tidak dipindai. `.move_log.json` dan `.rahasia.txt` tidak muncul di daftar. Isi subfolder juga tidak dipindai. File yang sudah masuk `Documents/` atau kategori lain tidak diangkat kembali ke akar oleh scan.
 
-## Jalur agen CLI
+## Jalur agen CLI (lama, sebelum integrasi)
+
+Bagian ini menjelaskan perilaku `main.py` sebelum integrasi (commit `4a63a5f`) dan dipertahankan sebagai acuan evaluasi lama. Sejak integrasi, `main.py` memakai sistem terpadu di atas.
 
 Alurnya ada di `main.py`.
 
@@ -102,9 +139,11 @@ Model agen: `ChatOllama`, `qwen2.5:7b`, `temperature=0`, `num_ctx=8192`.
 
 Kategori lain ditolak dan file tidak bergerak. Folder tujuan dibuat kalau belum ada. Kalau nama yang sama sudah ada di tujuan, file dilewati. Isi yang lama tidak ditimpa, dan file baru tetap di tempatnya. Kalau berhasil, kembaliannya `{nama} dipindahkan ke {kategori}/`.
 
-Agen ini tidak menulis `.move_log.json` dan tidak punya undo. Mengembalikan demo hanya lewat `reset_workspace.py`, dan itu menghapus seluruh `test_workspace/`.
+Agen lama ini tidak menulis `.move_log.json` dan tidak punya undo (sudah diatasi oleh sistem terpadu). Mengembalikan demo hanya lewat `reset_workspace.py`, dan itu menghapus seluruh `test_workspace/`.
 
 ## Jalur organizer isi
+
+Fungsi di bagian ini kini dipakai sistem terpadu sebagai tool dan executor.
 
 `content_organizer.py` mengerjakan klasifikasi. Dashboard dan CLI-nya memakai fungsi yang sama.
 
@@ -162,20 +201,21 @@ Angka di bawah hero adalah jumlah file lepas dan jumlah kategori yang sudah dike
 
 Pengaturan analisis ada di tiga kolom: model Ollama, ambang confidence, dan panjang cuplikan. Daftar model diambil dari paket Python `ollama` kalau terpasang dan daemon-nya menjawab. Kalau tidak, pilihannya `qwen2.5:7b` dan `qwen3.5:9b`.
 
-Tabel file menampilkan nama, tipe, ukuran dalam KB, dan jalur keputusan. `.txt`, `.md`, `.pdf`, dan `.docx` ditandai "LLM (isi file)". Sisanya "Aturan ekstensi".
+Tabel file menampilkan nama, tipe, ukuran dalam KB, dan jalur keputusan. `.txt`, `.md`, `.pdf`, dan `.docx` ditandai "Agen + analisis isi (LLM)". Sisanya "Agen + aturan ekstensi".
 
 Kategori bisa diketik sendiri, dipisah koma, atau diminta dari model lewat tombol usulan. Analisis tidak bisa dimulai sebelum ada file dan ada sedikitnya satu kategori.
 
-Selama analisis, progress menampilkan nama file dan kategori sementaranya. Selesai, rencana muncul sebagai tabel yang bisa diedit.
+Tombol "Mulai analisis" menjalankan agen terpadu (`integrated.plan_folder`). Selama analisis, progress menampilkan nama file, kategori usulan, dan metodenya. Selesai, rencana muncul sebagai tabel yang bisa diedit. Belum ada file yang dipindah pada tahap ini.
 
 - Centang `Pindah` bisa dihilangkan untuk melewati file.
 - Kategori bisa diganti dari dropdown. Isinya gabungan kategori pengguna, `Perlu Ditinjau`, `Others`, kunci aturan ekstensi, dan kategori yang sudah ada di rencana.
-- Nama file, confidence, metode, waktu, dan ringkasan tidak bisa diedit.
+- Nama file, confidence, metode, jumlah tool call, waktu, dan ringkasan tidak bisa diedit.
 - Grafik batang menghitung file yang masih dicentang per kategori.
+- Expander "Jejak tool call agen per file" menampilkan setiap langkah agen: instruksi, tool call beserta argumennya, hasil tool, dan catatan verifier.
 
-Empat metrik menyertai rencana: waktu total, rata-rata detik per file yang lewat LLM, jumlah file LLM dibanding seluruh file, dan jumlah `Perlu Ditinjau`.
+Lima metrik menyertai rencana: waktu total, rata-rata detik per file (semua file, acuan IK-5 ≤ 10 detik), jumlah file yang dianalisis isinya dibanding seluruh file, jumlah tool call agen (dengan jumlah fallback verifier di tooltip), dan jumlah `Perlu Ditinjau`.
 
-Pemindahan membutuhkan centang "Saya sudah memeriksa rencana di atas". Setiap keberhasilan ditambah ke log. Log lama ditimpa. Halaman kemudian dimuat ulang. File yang gagal tidak menggagalkan file lain, dan pesan gagalnya tetap tampil.
+Pemindahan membutuhkan centang "Saya sudah memeriksa rencana di atas" lalu dijalankan oleh `content_organizer.execute_plan`. Setiap keberhasilan ditambah ke log. Log lama ditimpa bila ada file yang berhasil dipindah. Halaman kemudian dimuat ulang. File yang gagal tidak menggagalkan file lain, dan pesan gagalnya tetap tampil.
 
 Setelah ada file yang berhasil dipindahkan, bagian Laporan pemindahan muncul. Ringkasannya menyebut folder yang baru dibuat dan jumlah file di setiap folder tujuan. Tombol **Unduh laporan** mengunduh `laporan-pemindahan.md`. Isi berkas itu: folder yang dibuat pada pemindahan ini, lalu daftar lengkap berkas di setiap folder tujuan. Berkas yang baru dipindahkan ditandai "dipindahkan sekarang". Berkas yang sudah ada di folder itu tetap tercantum tanpa tanda. Laporan hilang dari halaman kalau folder diganti, di-reset, atau pemindahan dibatalkan.
 
@@ -187,7 +227,7 @@ Tema di `.streamlit/config.toml` memakai latar `#c5ced6`, primer `#12315c`, teks
 
 Huruf besar tidak berpengaruh. `.MP4` dan `.mp4` sama. Yang dilihat hanya sufiks terakhir, jadi `laporan.final.pdf` adalah `.pdf`, dan `arsip.tar.gz` adalah `.gz`.
 
-`tools.py` dan `content_organizer.py` memakai peta yang sama, dengan satu perbedaan: `.ipynb` ada di Code pada `tools.py`, dan tidak ada di peta content organizer. Di organizer, `.ipynb` masuk `Others`.
+Peta ini hanya didefinisikan di `categories.py` dan dipakai semua modul. `.ipynb` masuk Code di semua jalur.
 
 ### Documents
 
@@ -211,9 +251,7 @@ Di organizer, aturan ini hanya dipakai kalau teks tidak bisa diambil. PDF dan DO
 
 ### Code
 
-`.py` `.js` `.ts` `.tsx` `.mts` `.cts` `.jsx` `.java` `.c` `.cpp` `.h` `.html` `.css`
-
-Ditambah `.ipynb` hanya di `tools.py`.
+`.py` `.js` `.ts` `.tsx` `.mts` `.cts` `.jsx` `.java` `.c` `.cpp` `.h` `.html` `.css` `.ipynb`
 
 ### Data
 
@@ -231,7 +269,7 @@ Semua sufiks yang tidak ada di peta, termasuk file tanpa ekstensi.
 
 ## Pemindahan di content organizer
 
-`safe_move` menyelesaikan path sumber lebih dulu. Symlink yang mengarah ke luar folder ditolak, dan berkas di luar itu tidak berubah. Nama kategori dibersihkan dari karakter `\ / : * ? " < > |`. Nama yang kosong setelah dibersihkan menjadi `Perlu Ditinjau`. Karena garis miring dihapus, kategori seperti `../../tmp` menjadi nama folder `....tmp` di dalam folder kerja, bukan path di luar.
+`safe_move` menyelesaikan path sumber lebih dulu. Symlink yang mengarah ke luar folder ditolak, dan berkas di luar itu tidak berubah. Nama kategori dibersihkan dari karakter `\ / : * ? " < > |`. Nama yang kosong setelah dibersihkan menjadi `Perlu Ditinjau`. Karena garis miring dihapus, kategori seperti `../../tmp` menjadi nama folder `....tmp` di dalam folder kerja, bukan path di luar. Kategori yang setelah dibersihkan menunjuk ke akar atau ke luar (misalnya `..` atau `.`) dialihkan ke `Perlu Ditinjau`.
 
 Kalau tujuan sudah ada, file tidak ditimpa. Nama baru memakai `{nama}_{angka}{ekstensi}`, mulai dari 1. Isi file lama tetap di nama aslinya.
 
@@ -320,22 +358,31 @@ Tiga belas pemeriksaan batas lulus.
 
 ## Ketergantungan
 
-`requirements.txt` mengunci paket agen:
+Semua paket kini ada di `requirements.txt`: paket agen (versi dikunci: `langchain==1.4.9`, `langchain-core==1.7.6`, `langchain-ollama==1.1.0`, `langgraph==1.2.20`), `pydantic`, `streamlit`, `pandas`, `ollama` (opsional, untuk daftar model di dashboard), `pypdf`, `python-docx`, dan `pytest`. Daemon Ollama tetap diperlukan saat analisis benar-benar dijalankan.
 
-- `langchain==1.4.9`
-- `langchain-core==1.7.6`
-- `langchain-ollama==1.1.0`
-- `langgraph==1.2.20`
+### Uji otomatis sistem terpadu
 
-Dashboard dan ekstraksi dokumen membutuhkan paket yang sudah dipasang di `venv` tetapi belum ditulis di `requirements.txt`: `streamlit`, `pandas`, `pypdf`, dan `python-docx`. Mendaftar model yang terpasang membutuhkan paket Python `ollama`. Tanpa paket itu, dashboard tetap membuka dua nama model bawaan. Daemon Ollama tetap diperlukan saat analisis LLM benar-benar dijalankan.
+`python -m pytest -q tests` menjalankan `tests/test_integrasi.py` tanpa Ollama. LLM agen dan LLM klasifikasi diganti model palsu. Yang diuji:
+
+- Rencana tidak mengubah isi folder (dry-run), kategori setiap file benar, confidence rendah ke `Perlu Ditinjau`, `.ipynb` ke `Code`.
+- Jejak tool call: dokumen `analyze_file_content` lalu `propose_move`, file lain langsung `propose_move`. Jumlah panggilan LLM sesuai perhitungan (tanpa round-trip sia-sia).
+- Konfirmasi, pemindahan, laporan, lalu undo mengembalikan byte semua file.
+- Verifier: agen diam, agen melewatkan analisis, dan Ollama error tetap menghasilkan rencana yang aman.
+- Tanpa menimpa, batas folder (path luar, `../`, symlink keluar, kategori `..`, akar filesystem).
+- Satu peta ekstensi untuk semua modul.
+- CLI `main.py`: tolak konfirmasi tidak memindahkan apa pun, terima konfirmasi memindahkan, `--undo` mengembalikan.
+- Dashboard (Streamlit `AppTest`): analisis, rencana, jejak, konfirmasi, pindah, laporan, undo.
+
+Yang **belum** diuji otomatis: akurasi kategori dan latensi dengan model sungguhan. Itu harus diukur ulang dengan Ollama (lihat IK-1, IK-2, IK-5 di laporan).
 
 ## Batas yang sengaja ada
 
 - Tidak ada pemindaian rekursif.
-- Agen CLI tidak membaca PDF atau DOCX, dan tidak bisa undo per file.
+- Undo hanya untuk batch pemindahan terakhir, bukan per file.
 - Reset demo bersifat merusak: seluruh `test_workspace/` diganti salinan cadangan.
 - Reset folder biasa hanya mengembalikan apa yang tercatat di log terakhir. Pemindahan manual di luar aplikasi tidak bisa dibatalkan dari tombol itu.
-- Dua mesin berbeda pada nama yang bentrok dan pada `.ipynb`.
+- `tools.move_file` (lama) masih melewatkan nama yang bentrok, sedangkan executor terpadu memberi akhiran `_1`. Agen terpadu tidak memakai `move_file`.
+- Latensi per file bergantung pada model dan perangkat. Dokumen butuh 3 panggilan LLM, file lain 1.
 - Kategori berbasis isi baru akurat sejauh model dan cuplikan yang dikirim. Uji otomatis belum mengukur bagian itu.
 - Riwayat perbandingan model hilang ketika sesi Streamlit berakhir.
 - Perubahan kode Python tidak selalu langsung terlihat di dashboard yang sudah berjalan. Proses Streamlit perlu dijalankan ulang.

@@ -1,4 +1,18 @@
+# Agen (versi dikunci, sudah diuji)
 langchain==1.4.9
 langchain-core==1.7.6
 langchain-ollama==1.1.0
 langgraph==1.2.20
+pydantic>=2.7
+
+# Dashboard
+streamlit>=1.50
+pandas>=2.2
+ollama>=0.4          # opsional: daftar model terpasang di dashboard
+
+# Ekstraksi isi dokumen
+pypdf>=4.0
+python-docx>=1.1
+
+# Pengujian
+pytest>=8.0
