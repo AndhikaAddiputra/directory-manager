@@ -406,8 +406,11 @@ with st.container(key="shell"):
 
         # ---------------- 2. Kategori ----------------
         st.markdown('<div id="kategori"></div>', unsafe_allow_html=True)
-        st.subheader("Tentukan kategori")
-        mode = st.radio("Cara menentukan kategori", ["Ketik sendiri", "Diusulkan AI"], horizontal=True)
+        st.subheader("Kategori untuk dokumen (dianalisis isinya)")
+        st.caption("Kategori ini hanya dipakai untuk file dokumen (.txt, .md, .pdf, .docx) yang isinya dibaca agen. "
+                   "File lain (gambar, arsip, data, kode, dll.) dikelompokkan otomatis per jenisnya, "
+                   "misalnya Images, Archives, Data.")
+        mode = st.radio("Cara menentukan kategori dokumen", ["Ketik sendiri", "Diusulkan AI"], horizontal=True)
         if mode == "Diusulkan AI" and st.button("Minta usulan kategori dari AI", disabled=not files):
             apply_model(model)
             with st.spinner("AI membaca cuplikan file..."):
@@ -419,11 +422,11 @@ with st.container(key="shell"):
                     if len(samples) >= 8:
                         break
                 ss.cats_raw = ", ".join(co.propose_categories(samples))
-        raw = st.text_input("Daftar kategori (pisahkan dengan koma)", key="cats_raw",
+        raw = st.text_input("Daftar kategori dokumen (pisahkan dengan koma)", key="cats_raw",
                             placeholder="Jurnal AI, Ekonomi, SCADA")
         categories = parse_cats(raw)
         if categories:
-            st.write("Kategori dipakai:", " | ".join(f"`{c}`" for c in categories))
+            st.write("Kategori dokumen dipakai:", " | ".join(f"`{c}`" for c in categories))
 
         # ---------------- 3. Analisis ----------------
         st.markdown('<div id="analisis"></div>', unsafe_allow_html=True)
